@@ -1,0 +1,107 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+
+stages: [test, publish]
+
+default:
+  tags: [docker, lab03-25606]
+
+smoke:
+  image: python:3.12-slim
+  stage: test
+  rules:
+    - when: on_success
+  before_script:
+    - mkdir -p reports
+    - python --version > reports/environment.txt
+    - python -m pip install -r requirements-dev.txt
+    - python -m pip freeze >> reports/environment.txt
+  script:
+    - python -m pytest -q --junitxml=reports/junit.xml
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths:
+      - reports/junit.xml
+      - reports/environment.txt
+    reports:
+      junit: reports/junit.xml
+
+bandit:
+  stage: test
+  image: python:3.12-slim
+  rules:
+    - when: on_success
+  script:
+    - python -m pip install bandit==1.9.4
+    - mkdir -p reports
+    - bandit -r app -f html -o reports/bandit.html
+  artifacts:
+    when: always
+    paths:
+      - reports/bandit.html
+
+publish_lab03:
+  stage: publish
+  image: docker:29-cli
+  needs:
+    - job: smoke
+      artifacts: false
+    - job: bandit
+      artifacts: false
+  rules:
+    - if: >-
+        $CI_PIPELINE_SOURCE == "merge_request_event" &&
+        $CI_MERGE_REQUEST_SOURCE_PROJECT_ID ==
+        $CI_MERGE_REQUEST_PROJECT_ID
+  services:
+    - name: docker:29-dind
+      alias: docker
+      variables:
+        HEALTHCHECK_TCP_PORT: "2375"
+  variables:
+    FF_NETWORK_PER_BUILD: "true"
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - image="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+    - >-
+      printf '%s\n' "$CI_REGISTRY_PASSWORD" |
+      docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER"
+      --password-stdin
+    - docker build -t "$image" .
+    - apk add --no-cache jq
+    - docker create --name trivy-src aquasec/trivy:0.76.2
+    - docker cp trivy-src:/usr/local/bin/trivy /usr/local/bin/trivy
+    - docker rm trivy-src
+    - rm -rf reports/image image.tar
+    - mkdir -p reports/image
+    - ID_BEFORE_SCAN=$(docker image inspect --format '{{.Id}}' "$image")
+    - echo "LOCAL_ID_BEFORE_SCAN=$ID_BEFORE_SCAN"
+    - docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image" | tee reports/image/platform.txt
+    - docker image save --output image.tar "$image"
+    - trivy image --input image.tar --scanners vuln --list-all-pkgs --format json --output reports/image/trivy.json --exit-code 0
+    - trivy --version | tee reports/image/trivy-version.txt
+    - sh scripts/trivy_gate.sh reports/image/trivy.json
+    - ID_BEFORE_PUSH=$(docker image inspect --format '{{.Id}}' "$image")
+    - echo "LOCAL_ID_BEFORE_PUSH=$ID_BEFORE_PUSH"
+    - |
+      if [ "$ID_BEFORE_SCAN" != "$ID_BEFORE_PUSH" ]; then
+        echo "Image ID changed, stopping before push"
+        exit 1
+      fi
+    - docker push "$image"
+    - mkdir -p reports/registry
+    - >-
+      printf '%s\n' "image=$image" "runner_id=$CI_RUNNER_ID"
+      > reports/registry/image.txt
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths:
+      - reports/image/
+      - reports/registry/image.txt
