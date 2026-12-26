@@ -40,6 +40,8 @@ After the fixes: 12 tests passing and no Bandit issues.
 
 ## Lab 4: Trivy publish gate
 
+Full before/after comparison: [docs/trivy-before-after.md](docs/trivy-before-after.md)
+
 `scripts/trivy_gate.sh` reads the Trivy JSON report and decides:
 
 - **Block** (exit 1): at least one HIGH or CRITICAL finding.
